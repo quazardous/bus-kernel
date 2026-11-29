@@ -189,7 +189,7 @@ implementation runs them from its tests:
 
 ```toml
 [dev-dependencies]
-bus-kernel = { version = "0.3", features = ["conformance"] }
+bus-kernel = { version = "0.4", features = ["conformance"] }
 ```
 
 ```rust,ignore
@@ -219,8 +219,9 @@ check naming an id the page does not have.
 `bus-kernel` follows `bus-contract`'s minor versions: 0.1 implements
 bus-contract 0.3, 0.2 implements bus-contract 0.4, 0.3 implements
 bus-contract 0.5 with its capability contracts at 0.2
-(`bus-contract-defer`, `-timings`, `-journal`, `-crossing`); a new
-contract minor brings a new kernel minor.
+(`bus-contract-defer`, `-timings`, `-journal`, `-crossing`), 0.4
+implements bus-contract 1 with its capability contracts at 0.3; a new
+contract version brings a new kernel minor.
 
 ## Next to an event bus, not on it
 

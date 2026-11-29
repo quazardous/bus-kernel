@@ -1,5 +1,15 @@
 # Changelog
 
+## 0.4.0
+
+Moves to bus-contract 1.0 and its capability crates at 0.3
+(`bus-contract-defer`, `-timings`, `-journal`, `-crossing`). No code
+change: bus-contract 1.0 is the API of 0.5 declared stable. The bump is
+a minor one because bus-kernel exposes the contract's types and
+re-exports its crates: a user moves the core and the capabilities
+together, to `"1"` and `"0.3"`, or Cargo pulls two core versions and
+the traits do not match.
+
 ## 0.3.1
 
 - Conformance: `crossing.declared_requests_fail_closed_alter_never`

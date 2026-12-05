@@ -1,5 +1,21 @@
 # Changelog
 
+## 0.4.1
+
+- A trace tap, the `Trace` capability (`bus_kernel::trace`, found as
+  `dyn Trace` through `Bus::capability`, `BusTrace::trace` on any bus):
+  a sink added with `observe` hears, on the emitting thread, each emit's
+  start and end (`Emit`, `Emitted`: point, kind, the ask a drain
+  answers, the listeners' time, how many ran, failed or refused), each
+  listener heard (`Heard`: listener, owner, time and outcome: ok,
+  refused, failed, or deferred to its thread), each ask (`Asked`) and
+  its drain (`Drained`), every event with a capture number that only
+  grows. It observes until its `Observing` guard drops. Gated by a
+  counter of observers: with none, an emit costs one relaxed atomic load
+  more and nothing is built. A sink never hears what it causes itself;
+  one that panics is ignored. The contract (`trace::CONTRACT`, "trace"
+  0.1) stays in the kernel until a second implementation offers it.
+
 ## 0.4.0
 
 Moves to bus-contract 1.0 and its capability crates at 0.3

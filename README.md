@@ -49,6 +49,11 @@ one failing contribution never breaks the others.
   `set_timing(false)` to stop counting). A pass over its point's budget
   (`PointSpec::budget`) goes to the `on_over_budget` sinks, its results
   kept.
+- **A trace tap.** The kernel offers a `Trace` capability: a sink added
+  with `observe` hears each emit's start and end, each listener heard
+  (owner, time, outcome), each ask and its drain, on the emitting
+  thread, with a capture number that only grows, until its guard drops.
+  With no sink, an emit costs one relaxed atomic load more.
 - **A journal and a relay from the host.** The host keeps the entries:
   `with_journal(journal)` (the contract's `Journal`) and
   `with_relay(host)` (a `RelayHost`: read from a cursor, record what is

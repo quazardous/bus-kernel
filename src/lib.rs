@@ -7,6 +7,7 @@ pub mod conformance;
 mod crossing;
 mod order;
 mod timing;
+pub mod trace;
 
 use std::any::{Any, TypeId};
 use std::cell::RefCell;
@@ -52,6 +53,7 @@ pub use bus_contract_timings::{
     Timings,
 };
 use timing::Stats;
+pub use trace::{BusTrace, Observing, Outcome, Trace, TraceEvent, TraceSink, Traced};
 
 /// Refuses a listener id that breaks the naming rule ([`check_id`]).
 fn check_listener_id(id: &str) -> Result<(), Refused> {
@@ -153,22 +155,30 @@ impl fmt::Debug for PointTiming {
 struct Pass {
     took: Duration,
     ran: bool,
+    /// How many listeners it ran.
+    heard: usize,
+    /// Whether the trace tap observes it ([`Trace`]), read once at its
+    /// start.
+    traced: bool,
     /// Each listener's time, kept only for a point with a budget (what an
     /// [`OverBudget`] names).
     listeners: Option<Vec<(String, Duration)>>,
 }
 
 impl Pass {
-    fn new(budget: Option<Duration>) -> Pass {
+    fn new(budget: Option<Duration>, traced: bool) -> Pass {
         Pass {
             took: Duration::ZERO,
             ran: false,
+            heard: 0,
+            traced,
             listeners: budget.map(|_| Vec::new()),
         }
     }
 
+    /// Counts a timed listener run (its time is added by
+    /// [`Kernel::call`], timed or not).
     fn add(&mut self, id: &str, took: Duration) {
-        self.took += took;
         self.ran = true;
         if let Some(l) = &mut self.listeners {
             l.push((id.to_owned(), took));
@@ -272,6 +282,8 @@ impl Slot {
 pub struct Kernel {
     /// Its key in each thread's local listeners.
     id: u64,
+    /// The trace tap ([`Trace`]): off while nothing observes.
+    tap: Arc<trace::Tap>,
     points: RwLock<BTreeMap<&'static str, Slot>>,
     sinks: RwLock<Vec<FailureSink>>,
     wakers: RwLock<Vec<PendingWaker>>,
@@ -327,6 +339,7 @@ impl Kernel {
     pub fn with_default_deadline(deadline: Duration) -> Kernel {
         Kernel {
             id: NEXT_KERNEL.fetch_add(1, Ordering::Relaxed),
+            tap: Arc::default(),
             points: RwLock::new(BTreeMap::new()),
             sinks: RwLock::new(Vec::new()),
             wakers: RwLock::new(Vec::new()),
@@ -749,7 +762,15 @@ impl Kernel {
         let mut ran = Vec::new();
         let mut failures = Vec::new();
         let mut refused = None;
-        let mut pass = Pass::new(p.budget);
+        let mut pass = Pass::new(p.budget, self.tap.on());
+        if pass.traced {
+            self.tap.send(|| Traced::Emit {
+                point: p.point,
+                kind: self.kind_of(p.point),
+                ask: None,
+                queued: true,
+            });
+        }
         let (mut value, fresh) = match p.work {
             Work::Alter(value, clone) => (Some((value, clone)), None),
             Work::Collect(fresh) => (None, Some(fresh)),
@@ -790,6 +811,7 @@ impl Kernel {
                 }
             }
         }
+        self.emitted(p.point, &pass, failures.len(), refused.is_some());
         self.end_pass(p.point, &p.timing, p.budget, pass);
         let mut run = PendingRun::new(p.point);
         run.ran = ran;
@@ -882,6 +904,12 @@ impl Kernel {
                 value,
                 clone,
             });
+        if self.tap.on() {
+            self.tap.send(|| Traced::Asked {
+                point: point.id,
+                ask,
+            });
+        }
         self.wake(thread);
         ask
     }
@@ -905,7 +933,16 @@ impl Kernel {
         };
         mine.into_iter()
             .map(|a| {
-                let (out, ran) = self.alter_erased(a.point, a.input, a.value, a.clone);
+                let (out, ran) = self.alter_erased(a.point, a.input, a.value, a.clone, Some(a.ask));
+                if self.tap.on() {
+                    self.tap.send(|| Traced::Drained {
+                        point: a.point.id,
+                        ask: a.ask,
+                        ran: ran.clone(),
+                        failures: out.failures.len(),
+                        refused: out.refused.is_some(),
+                    });
+                }
                 let mut run = PendingRun::new(a.point.id);
                 run.ran = ran;
                 run.failures = out.failures;
@@ -966,6 +1003,7 @@ impl Kernel {
         input: AnyInput,
         value: AnyValue,
         clone: CloneFn,
+        ask: Option<u64>,
     ) -> AlterRun {
         let Snapshot {
             entries,
@@ -975,13 +1013,22 @@ impl Kernel {
             timing,
             budget,
         } = self.snapshot(&key);
-        let mut pass = Pass::new(budget);
+        let mut pass = Pass::new(budget, self.tap.on());
+        if pass.traced {
+            self.tap.send(|| Traced::Emit {
+                point: key.id,
+                kind: key.kind,
+                ask,
+                queued: false,
+            });
+        }
         let mut value = value;
         let mut deferred = Vec::new();
         let mut ran = Vec::new();
         let mut refused = None;
         for entry in &entries {
             if entry.elsewhere() {
+                self.passed_on(key.id, entry, &pass);
                 deferred.push(entry.clone());
                 continue;
             }
@@ -1009,6 +1056,7 @@ impl Kernel {
                 None => {}
             }
         }
+        self.emitted(key.id, &pass, failures.len(), refused.is_some());
         self.end_pass(key.id, &timing, budget, pass);
         if refused.is_some() {
             // A refused request queues nothing for other threads.
@@ -1042,12 +1090,21 @@ impl Kernel {
             timing,
             budget,
         } = self.snapshot(&key);
-        let mut pass = Pass::new(budget);
+        let mut pass = Pass::new(budget, self.tap.on());
+        if pass.traced {
+            self.tap.send(|| Traced::Emit {
+                point: key.id,
+                kind: key.kind,
+                ask: None,
+                queued: false,
+            });
+        }
         let mut out = Collected::new();
         out.failures = failures;
         let mut deferred = Vec::new();
         for entry in &entries {
             if entry.elsewhere() {
+                self.passed_on(key.id, entry, &pass);
                 deferred.push(entry.clone());
                 continue;
             }
@@ -1072,6 +1129,8 @@ impl Kernel {
                 None => {}
             }
         }
+        let refused = out.refused.is_some();
+        self.emitted(key.id, &pass, out.failures.len(), refused);
         self.end_pass(key.id, &timing, budget, pass);
         out.deferred = deferred.iter().map(|e| e.id.clone()).collect();
         if !deferred.is_empty() {
@@ -1257,11 +1316,62 @@ impl Kernel {
                 timed(&*run, input, value, deadline)
             }
         };
+        pass.heard += 1;
+        pass.took += took;
+        if pass.traced {
+            self.tap.send(|| Traced::Heard {
+                point,
+                listener: entry.id.clone(),
+                owner: entry.opts.owner.clone(),
+                took,
+                outcome: match &result {
+                    Ok(_) => Outcome::Ok,
+                    Err(Verdict::Refuse(reason)) => Outcome::Refused(reason.clone()),
+                    Err(Verdict::Fail(kind)) => Outcome::Failed(kind.clone()),
+                },
+                threaded: entry.opts.threaded,
+                local: matches!(entry.run, Run::Local(_)),
+            });
+        }
         if self.timing.load(Ordering::Relaxed) {
             entry.timing.record(took);
             pass.add(&entry.id, took);
         }
         Some(result)
+    }
+
+    /// Reports a listener bound to another thread, queued for it.
+    fn passed_on(&self, point: &'static str, entry: &Entry, pass: &Pass) {
+        if pass.traced {
+            self.tap.send(|| Traced::Heard {
+                point,
+                listener: entry.id.clone(),
+                owner: entry.opts.owner.clone(),
+                took: Duration::ZERO,
+                outcome: Outcome::Deferred,
+                threaded: entry.opts.threaded,
+                local: true,
+            });
+        }
+    }
+
+    /// Reports the end of a traced pass.
+    fn emitted(&self, point: &'static str, pass: &Pass, failures: usize, refused: bool) {
+        if pass.traced {
+            self.tap.send(|| Traced::Emitted {
+                point,
+                took: pass.took,
+                ran: pass.heard,
+                failures,
+                refused,
+            });
+        }
+    }
+
+    /// The kind of the point `point` (an alter point when nobody declared or
+    /// listened to it).
+    fn kind_of(&self, point: &str) -> PointKind {
+        self.read().get(point).map_or(PointKind::Alter, |s| s.kind)
     }
 
     /// Times listener runs (the default) or stops: when off, nothing is
@@ -1475,7 +1585,7 @@ impl Bus for Kernel {
         value: AnyValue,
         clone: CloneFn,
     ) -> Altered<AnyValue> {
-        self.alter_erased(point, input, value, clone).0
+        self.alter_erased(point, input, value, clone, None).0
     }
 
     fn collect_any(&self, point: PointKey, input: AnyInput, fresh: FreshFn) -> Collected<AnyValue> {
@@ -1494,7 +1604,7 @@ impl Bus for Kernel {
         Kernel::listeners(self, point)
     }
 
-    /// `Defer` and `Timings` always; `Journal` with a journal
+    /// `Defer`, `Timings` and `Trace` always; `Journal` with a journal
     /// ([`Kernel::with_journal`]); `Relay` with a journal and a relay.
     /// The contract crates' extension traits (`BusDefer::defer`, …) go
     /// through this lookup, so the two always agree.
@@ -1507,6 +1617,8 @@ impl Bus for Kernel {
             self.journal
                 .is_some()
                 .then(|| Provided::new::<dyn Journal>(self, &AS_JOURNAL))
+        } else if contract == TypeId::of::<dyn Trace>() {
+            Some(Provided::new::<dyn Trace>(self, &AS_TRACE))
         } else if contract == TypeId::of::<dyn Relay>() {
             (self.journal.is_some() && self.relay.is_some())
                 .then(|| Provided::new::<dyn Relay>(self, &AS_RELAY))
@@ -1522,6 +1634,17 @@ static AS_DEFER: Cast<dyn Defer> = |bus| bus.downcast_ref::<Kernel>().map(|k| k 
 static AS_TIMINGS: Cast<dyn Timings> = |bus| bus.downcast_ref::<Kernel>().map(|k| k as _);
 static AS_JOURNAL: Cast<dyn Journal> = |bus| bus.downcast_ref::<Kernel>().map(|k| k as _);
 static AS_RELAY: Cast<dyn Relay> = |bus| bus.downcast_ref::<Kernel>().map(|k| k as _);
+static AS_TRACE: Cast<dyn Trace> = |bus| bus.downcast_ref::<Kernel>().map(|k| k as _);
+
+impl Trace for Kernel {
+    fn add_trace_sink(&self, sink: TraceSink) -> Observing {
+        self.tap.add(sink)
+    }
+
+    fn observers(&self) -> usize {
+        self.tap.observers()
+    }
+}
 
 /// The host's journal ([`Kernel::with_journal`]), behind the kernel's
 /// own check of what may be published.
